@@ -63,13 +63,16 @@ e-mail:           owner@shop.com.ua
 """
 NETS = {"104.16.1.1": (13335, "CLOUDFLARENET - Cloudflare, Inc., US", "Cloudflare, Inc.", "abuse@cloudflare.com"),
         "88.198.1.1": (24940, "HETZNER-AS, DE", "Hetzner Online GmbH", "abuse@hetzner.com"),
+        "104.16.2.2": (13335, "CLOUDFLARENET - Cloudflare, Inc., US", "Evil Corp", "abuse@own-range.com"),
+        "88.198.2.2": (64500, "EVIL-AS, US", "Evil Corp", "abuse@self-hosted.com"),
         "156.154.1.1": (12008, "ULTRADNS, US", "Example DNS Ltd", "abuse@example-dns.net")}
 DNS = {("evil-login.com", "A"): ["104.16.1.1"], ("evil-login.com", "NS"): ["kate.ns.cloudflare.com."],
        ("kate.ns.cloudflare.com", "A"): ["104.16.1.1"], ("mail.evil-login.com", "A"): ["88.198.1.1"],
        ("shop.com.ua", "A"): ["88.198.1.1"], ("shop.com.ua", "NS"): ["ns1.example-dns.net."],
        ("ns1.example-dns.net", "A"): ["156.154.1.1"], ("bank.pages.dev", "A"): ["104.16.1.1"],
+       ("own-range.com", "A"): ["104.16.2.2"], ("self-hosted.com", "A"): ["88.198.2.2"],
        ("iana.org", "A"): ["192.0.43.8"]}
-MX = {"namecheap.com", "cloudflare.com", "hetzner.com", "imena.ua", "example-dns.net"}
+MX = {"namecheap.com", "cloudflare.com", "hetzner.com", "imena.ua", "example-dns.net", "own-range.com", "self-hosted.com"}
 PSL = "// ===BEGIN ICANN DOMAINS===\ncom\nua\ncom.ua\ndev\nnet\nuk\nco.uk\n*.ck\n!www.ck\n// ===END===\n" \
       + "".join("tld%04d\n" % i for i in range(1100)) + "// ===BEGIN PRIVATE DOMAINS===\npages.dev\n"
 PAGE = "<html><title>Sign in <script>alert(1)</script></title><form><input name=p type='password'></form>"
@@ -96,7 +99,7 @@ def fake_http(url, **kw):
         return 200, url, {}, b'ID,Registrar Name,Status,RDAP Base URL,Reference\r\n1068,"NameCheap, Inc.",Accredited,https://rdap.namecheap.com/,\r\n'
     if h in ("rdap.verisign.com", "rdap.namecheap.com"):
         d = u.path.rsplit("/", 1)[1].lower()
-        return js(rdap_com(d, "https://rdap.namecheap.com/domain/" + d)) if d == "evil-login.com" else nf()
+        return js(rdap_com(d, "https://rdap.namecheap.com/domain/" + d)) if d in ("evil-login.com", "own-range.com", "self-hosted.com") else nf()
     if h == "rdap.hostmaster.ua":
         return js(RDAP_UA)
     if h == "who-dat.as93.net":
@@ -109,7 +112,7 @@ def fake_http(url, **kw):
         r = q["resource"]
         if "neighbours" in u.path:
             return js({"data": {"neighbours": [{"asn": i, "type": "left"} for i in range(1, 100)]}})
-        return js({"data": {"abuse_contacts": [NETS[r][3]] if r in NETS else []}})
+        return js({"data": {"abuse_contacts": [NETS[r][3]] if r in NETS else ["abuse@cloudflare.com"] if r == "AS13335" else []}})
     if h == "dns.google":
         n, t = q["name"], q["type"]
         code = {"A": 1, "NS": 2, "MX": 15, "TXT": 16, "AAAA": 28}[t]
@@ -229,6 +232,14 @@ class Lookup(Base):
         r = self.run_one("bank.pages.dev")
         self.assertEqual([x["key"] for x in r["recipients"] if x["step"] == 1][0], "platform")
         self.assertNotIn("registrar", [x["key"] for x in r["recipients"]])
+
+    def test_never_leads_with_the_reported_sites_own_address(self):
+        r = self.run_one("own-range.com")   # behind Cloudflare, on the customer's own IP range
+        self.assertEqual([e["email"] for e in self.rec(r, "cdn")["emails"]], ["abuse@cloudflare.com"])
+        x = self.rec(self.run_one("self-hosted.com"), "hosting")
+        self.assertTrue(x["emails"][0]["own"])
+        self.assertIn("власника", x["note"])
+        self.assertNotIn("mailto:", a.rec_html(r, x, "u"))
 
     def test_unregistered(self):
         r = self.run_one("nothing-here.com")

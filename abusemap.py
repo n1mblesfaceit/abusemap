@@ -27,7 +27,7 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 UA = "Mozilla/5.0 (compatible; abusemap/%s; +https://github.com/n1mblesfaceit/abusemap)" % VERSION
 HOME = Path.home()
 CACHE_DIR = HOME / ".abusemap"
@@ -733,7 +733,7 @@ def consensus(sources):
         real = [s for s in ss if s["counts"]]
         out.append({
             "email": e, "sources": [s["service"] for s in ss], "n": len(real),
-            "level": "confirmed" if len(real) >= 2 else "single",
+            "own": False, "level": "confirmed" if len(real) >= 2 else "single",
             "generic": all(s["note"].startswith("загальний") for s in ss),
         })
     out.sort(key=lambda x: (-x["n"], "abuse" not in x["email"], x["email"]))
@@ -871,6 +871,21 @@ def lookup_ip(ip):
     return memo(("ip", ip), run)
 
 
+def cdn_emails(info):
+    """The CDN's own address. Customers may bring their own IP range, and then the
+    IP registries name the customer, who can be the very person being reported."""
+    word = re.sub(r"[^a-z]", "", info["cdn"].lower())
+    own = [e for e in info["emails"] if word in re.sub(r"[^a-z]", "", e["email"].rsplit("@", 1)[1])]
+    if own:
+        return own
+    asn = next((a for a, n in CDN_ASN.items() if n == info["cdn"]), 0)
+    found = consensus([ripestat_abuse("AS%d" % asn)]) if asn else []
+    if not found and info["cdn"] == "Cloudflare":
+        found = [{"email": "abuse@cloudflare.com", "sources": ["вбудований довідник"], "n": 1,
+                  "level": "single", "generic": False}]
+    return found
+
+
 def upstreams(asn):
     """Transit providers, only for small networks where the list means something."""
     def run():
@@ -998,7 +1013,7 @@ def mail_ok(email):
 
 
 def recipient(step, role, key, org="", emails=None, phones=None, form="", note="", draft=True):
-    return {"step": step, "role": role, "key": key, "org": org, "emails": list(emails or []),
+    return {"step": step, "role": role, "key": key, "org": org, "emails": [dict(e) for e in emails or []],
             "phones": list(phones or [])[:3], "form": form, "note": note, "draft": draft}
 
 
@@ -1106,7 +1121,7 @@ def analyze(item):
             note = ("Це проксі, а не хостинг. У відповідь на повну скаргу Cloudflare повідомляє, хто справжній хостер: "
                     "після цього напишіть і йому." if i["cdn"] == "Cloudflare" else
                     "Це проксі/CDN. Попросіть у скарзі назвати справжнього хостера.")
-            rec.append(recipient(1, "CDN / проксі", "cdn", i["cdn"], i["emails"], i["phones"], form_for(i["cdn"]), note))
+            rec.append(recipient(1, "CDN / проксі", "cdn", i["cdn"], cdn_emails(i), [], form_for(i["cdn"]), note))
         else:
             rec.append(recipient(1, "Хостинг", "hosting", i["org"], i["emails"], i["phones"],
                                  form_for(i["org"], i["as_name"], *[e["email"].rsplit("@", 1)[1] for e in i["emails"][:1]]),
@@ -1155,6 +1170,13 @@ def finish(r):
     """Merge equal contacts, check mail domains, add the search/browser steps."""
     merged, by_mail = [], {}
     for x in r["recipients"]:
+        for e in x["emails"]:
+            # Never lead with an address that belongs to the reported site itself.
+            dom = e["email"].rsplit("@", 1)[1]
+            e["own"] = not r["platform"] and (dom == r["registered_name"] or dom.endswith("." + r["registered_name"]))
+        x["emails"].sort(key=lambda e: e["own"])
+        if x["emails"] and x["emails"][0]["own"]:
+            x["note"] = (x["note"] + " Знайдена адреса належить самому сайту: скарга потрапить до його власника.").strip()
         top = x["emails"][0]["email"] if x["emails"] and x["emails"][0]["level"] != "guess" else ""
         if top and top in by_mail and x["key"] in ("dns", "hosting", "cdn"):
             y = by_mail[top]
@@ -1169,7 +1191,7 @@ def finish(r):
         x["emails"] = x["emails"][:4]
         for e in x["emails"]:
             e["mx"] = mail_ok(e["email"])
-        x["emails"].sort(key=lambda e: e["mx"] is False)
+        x["emails"].sort(key=lambda e: (e["own"], e["mx"] is False))
     r["recipients"] = sorted(merged, key=lambda x: x["step"])
     return r
 
@@ -1275,6 +1297,8 @@ def tag(cls, text):
 def mail_html(e):
     s = '<div class="mail"><strong>%s</strong> %s <span class="mut sm">%s</span>' % (
         E(e["email"]), tag(e["level"], LEVEL[e["level"]] + (": %d" % e["n"] if e["n"] > 1 else "")), E(", ".join(e["sources"])))
+    if e.get("own"):
+        s += " " + tag("bad", "адреса самого сайту")
     if e.get("mx") is False:
         s += " " + tag("bad", "домен не приймає пошту")
     return s + "</div>"
@@ -1292,7 +1316,7 @@ def rec_html(r, x, uid):
             E(x["form"]), "Сторінка реєстру" if x["key"] == "registry" else "Відкрити форму"))
     if x["draft"] and x["key"] in ASKS:
         subj, body = make_draft(r, x)
-        good = [e["email"] for e in x["emails"] if e.get("mx") is not False]
+        good = [e["email"] for e in x["emails"] if e.get("mx") is not False and not e.get("own")]
         if good:
             q = "mailto:%s?subject=%s&body=%s" % (urllib.parse.quote(good[0], safe="@"), urllib.parse.quote(subj),
                                                  urllib.parse.quote(body.replace("\n", "\r\n")))
@@ -1371,7 +1395,7 @@ def summary_cell(r, *keys):
     org, e = best(r, *keys)
     if not org and not e:
         return "—"
-    return E(org) + ("<br>%s %s" % (E(e["email"]), tag(e["level"], LEVEL[e["level"]])) if e else "")
+    return E(org) + ("<br>%s %s" % (E(e["email"]), tag("bad", "адреса самого сайту") if e.get("own") else tag(e["level"], LEVEL[e["level"]])) if e else "")
 
 
 def render_html(results, stamp):
@@ -1417,7 +1441,8 @@ def write_csv(path, results):
             for x in r["recipients"]:
                 for e in x["emails"] or [None]:
                     w.writerow([csv_safe(v) for v in (
-                        r["host"], x["step"], x["role"], x["org"], e["email"] if e else "", LEVEL[e["level"]] if e else "",
+                        r["host"], x["step"], x["role"], x["org"], e["email"] if e else "",
+                        ("адреса самого сайту" if e.get("own") else LEVEL[e["level"]]) if e else "",
                         ", ".join(e["sources"]) if e else "", x["form"], ", ".join(x["phones"]), r["category_name"])])
 
 
@@ -1432,7 +1457,7 @@ def print_summary(r):
         if x["step"] != 1:
             continue
         e = x["emails"][0] if x["emails"] else None
-        where = "%s (%s)" % (e["email"], LEVEL[e["level"]]) if e else x["form"] or "адресу не знайдено"
+        where = "%s (%s)" % (e["email"], "адреса самого сайту" if e.get("own") else LEVEL[e["level"]]) if e else x["form"] or "адресу не знайдено"
         print("    %-14s %s -> %s" % (x["role"], x["org"], where))
 
 

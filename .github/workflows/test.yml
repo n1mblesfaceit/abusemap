@@ -2,17 +2,23 @@ name: test
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
-        python: ["3.9", "3.13"]
+        include:
+          - {os: windows-latest, python: "3.9"}
+          - {os: windows-latest, python: "3.13"}
+          - {os: macos-latest, python: "3.13"}
+          - {os: ubuntu-latest, python: "3.13"}
     runs-on: ${{ matrix.os }}
     env:
       ABUSEMAP_NO_OPEN: "1"
-      PYTHONUTF8: "0"
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,4 +26,24 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests
       - name: Live run
-        run: python abusemap.py iana.org cloudflare.com hostmaster.ua
+        run: python abusemap.py iana.org hostmaster.ua namecheap.com hetzner.com
+      - name: What each service answered
+        shell: python
+        run: |
+          import json, pathlib
+          f = sorted((pathlib.Path.home() / "abusemap-results").glob("*/data.json"))[-1]
+          for r in json.loads(f.read_text("utf-8")):
+              print("##", r["host"], r.get("fatal", ""))
+              for s in (r.get("domain") or {}).get("sources", []) + [s for i in r.get("ips", []) for s in i["sources"]]:
+                  print("  ", "OK " if s["ok"] else "-- ", s["service"], "|", s["error"], "|", s["registrar"], "|", s["emails"])
+              for x in r.get("recipients", []):
+                  print("   =>", x["step"], x["role"], "|", x["org"], "|", [(e["email"], e["level"], e["own"], e["mx"]) for e in x["emails"]])
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call install.cmd
+          call "%LOCALAPPDATA%\Microsoft\WindowsApps\abusemap.cmd" --version
+      - name: Installer (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: sh install.sh && "$HOME/.local/bin/abusemap" --version
